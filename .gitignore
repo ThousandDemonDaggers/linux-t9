@@ -1,0 +1,10 @@
+out/
+**/__pycache__/
+*.pyc
+*.deb
+*.img
+*.img.xz
+*.asc~
+*private*
+.env
+.env.*

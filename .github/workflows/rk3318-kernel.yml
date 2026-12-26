@@ -1,0 +1,171 @@
+name: rk3318-kernel
+run-name: t9
+
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild even if the published kernel version is already up to date
+        type: boolean
+        default: false
+  schedule:
+    - cron: "17 21 * * *"
+  push:
+    branches:
+      - main
+    paths:
+      - "kernel/**"
+      - ".github/workflows/rk3318-kernel.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.decide.outputs.build }}
+      version: ${{ steps.decide.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Compare published kernel with the latest current version
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ github.event.inputs.force }}
+          EVENT_NAME: ${{ github.event_name }}
+          WORK_ROOT: ${{ github.workspace }}/out/kernel-build
+        run: |
+          set -euo pipefail
+          version="$(./kernel/build-rk3318.sh latest)"
+          published=""
+          signed=false
+          if gh release download apt --pattern Packages --dir /tmp/t9-apt --clobber; then
+            published="$(awk '
+              $1 == "Package:" && $2 == "linux-t9" { want=1; next }
+              want && $1 == "Version:" { print $2; exit }
+            ' /tmp/t9-apt/Packages)"
+          fi
+          if gh release download apt --pattern InRelease --dir /tmp/t9-apt --clobber; then
+            signed=true
+          fi
+          echo "latest kernel: $version"
+          echo "published package: ${published:-none}"
+          echo "signed apt metadata: $signed"
+          if [ "$FORCE" = "true" ]; then
+            echo "forced rebuild"
+            build=true
+          elif [ "$EVENT_NAME" = "push" ]; then
+            echo "kernel sources changed; build required"
+            build=true
+          elif [ "$published" = "${version}-t9" ] && [ "$signed" = "true" ]; then
+            echo "published kernel is already $version; skipping build"
+            build=false
+          else
+            echo "new kernel version available; build required"
+            build=true
+          fi
+          {
+            echo "build=$build"
+            echo "version=$version"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache /usr/share/swift /usr/local/share/powershell
+          df -h /
+
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex libssl-dev libelf-dev \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu libc6-dev-arm64-cross \
+            python3 git curl xz-utils rsync \
+            kmod cpio dwarves u-boot-tools dpkg-dev apt-utils gnupg dirmngr
+
+      - name: Build kernel
+        env:
+          WORK_ROOT: ${{ github.workspace }}/out/kernel-build
+        run: ./kernel/build-rk3318.sh build
+
+      - name: Build apt repository
+        env:
+          APT_SIGNING_KEY: ${{ secrets.T9_APT_SIGNING_KEY }}
+        run: |
+          if [ -n "$APT_SIGNING_KEY" ]; then
+            printf '%s\n' "$APT_SIGNING_KEY" | gpg --batch --import
+            APT_SIGNING_KEY="$(gpg --list-secret-keys --with-colons | awk -F: '/^sec:/ { print $5; exit }')"
+            if [ -z "$APT_SIGNING_KEY" ]; then
+              echo "T9_APT_SIGNING_KEY must contain the private key."
+              exit 1
+            fi
+            export APT_SIGNING_KEY
+          fi
+          ./kernel/apt/build-repo.sh out/kernel-build/artifacts out/apt-repo
+          if [ -n "$APT_SIGNING_KEY" ]; then
+            test -f out/apt-repo/InRelease
+            test -f out/apt-repo/Release.gpg
+          fi
+          cp kernel/apt/t9-kernel-archive-key.asc out/apt-repo/t9-kernel-archive-key.asc
+          cp kernel/apt/add-repo.sh out/apt-repo/add-repo.sh
+          cp out/kernel-build/reports/manifest.json out/apt-repo/manifest.json
+          cp out/kernel-build/reports/config out/apt-repo/config
+          cp out/kernel-build/reports/inventory.json out/apt-repo/inventory.json
+          patch_report="$(find out/kernel-build/reports -type f -name 'patch-*.json' | sort | tail -n 1)"
+          test -n "$patch_report" && test -f "$patch_report"
+          cp "$patch_report" out/apt-repo/patch-report.json
+          (
+            cd out/apt-repo
+            rm -f SHA256SUMS
+            sha256sum -- * > SHA256SUMS
+          )
+
+      - name: Upload packages and reports
+        uses: actions/upload-artifact@v7
+        with:
+          name: rk3318-kernel
+          path: |
+            out/kernel-build/artifacts/
+            out/kernel-build/reports/
+            out/apt-repo/
+          if-no-files-found: error
+
+      - name: Publish apt repository
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APT_SIGNING_KEY: ${{ secrets.T9_APT_SIGNING_KEY }}
+        run: |
+          if [ -z "$APT_SIGNING_KEY" ]; then
+            echo "T9_APT_SIGNING_KEY is missing; packages stay in the workflow artifact."
+            exit 0
+          fi
+          tag=apt
+          title="T9 - Kernel Linux Repository"
+          notes="Signed apt repository for the Linux kernel on RK3318 and RK3328 TV boxes running Armbian. It publishes linux-t9, with the kernel image and the board device trees."
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release edit "$tag" --title "$title" --notes "$notes" --target "$GITHUB_SHA"
+          else
+            gh release create "$tag" --target "$GITHUB_SHA" --title "$title" --notes "$notes"
+          fi
+          gh release view "$tag" --json assets --jq '.assets[].name' > /tmp/t9-published-assets
+          while IFS= read -r asset; do
+            [ -n "$asset" ] || continue
+            if [ ! -e "out/apt-repo/$asset" ]; then
+              gh release delete-asset "$tag" "$asset" --yes
+            fi
+          done < /tmp/t9-published-assets
+          gh release upload "$tag" out/apt-repo/* --clobber
